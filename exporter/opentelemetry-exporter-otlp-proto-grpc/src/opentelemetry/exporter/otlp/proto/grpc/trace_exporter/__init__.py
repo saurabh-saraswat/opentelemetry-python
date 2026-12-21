@@ -12,6 +12,7 @@ from grpc import ChannelCredentials, Compression, StatusCode
 from opentelemetry.exporter.otlp.proto.common.trace_encoder import (
     encode_spans,
 )
+from opentelemetry.exporter.otlp.proto.grpc import _timeout_from_env
 from opentelemetry.exporter.otlp.proto.grpc.exporter import (  # noqa: F401
     OTLPExporterMixin,
     _get_credentials,
@@ -74,7 +75,7 @@ class OTLPSpanExporter(
         insecure: Connection type
         credentials: Credentials object for server authentication
         headers: Headers to send when exporting
-        timeout: Backend request timeout in seconds
+        timeout: Backend request timeout in seconds. Zero disables the deadline.
         compression: gRPC compression method to use
     """
 
@@ -104,8 +105,8 @@ class OTLPSpanExporter(
                 OTEL_EXPORTER_OTLP_TRACES_CLIENT_CERTIFICATE,
             )
 
-        environ_timeout = environ.get(OTEL_EXPORTER_OTLP_TRACES_TIMEOUT)
-        environ_timeout = float(environ_timeout) if environ_timeout is not None else None
+        if timeout is None:
+            timeout = _timeout_from_env(OTEL_EXPORTER_OTLP_TRACES_TIMEOUT)
 
         compression = (
             environ_to_compression(OTEL_EXPORTER_OTLP_TRACES_COMPRESSION) if compression is None else compression
@@ -119,7 +120,7 @@ class OTLPSpanExporter(
             insecure=insecure,
             credentials=credentials,
             headers=headers or environ.get(OTEL_EXPORTER_OTLP_TRACES_HEADERS),
-            timeout=timeout or environ_timeout,
+            timeout=timeout,
             compression=compression,
             channel_options=channel_options,
             retryable_error_codes=retryable_error_codes,

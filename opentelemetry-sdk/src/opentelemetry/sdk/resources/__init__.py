@@ -64,7 +64,6 @@ import threading
 import uuid
 from collections.abc import Mapping, Sequence
 from json import dumps
-from os import environ
 from types import ModuleType
 from urllib import parse
 
@@ -73,6 +72,7 @@ from opentelemetry.sdk.environment_variables import (
     OTEL_EXPERIMENTAL_RESOURCE_DETECTORS,
     OTEL_RESOURCE_ATTRIBUTES,
     OTEL_SERVICE_NAME,
+    parse_string_env_var,
 )
 from opentelemetry.sdk.version import (
     __version__ as _OPENTELEMETRY_SDK_VERSION,
@@ -164,10 +164,19 @@ TELEMETRY_SDK_LANGUAGE = ResourceAttributes.TELEMETRY_SDK_LANGUAGE
 
 
 class Resource:
-    """A Resource is an immutable representation of the entity producing telemetry as Attributes."""
+    """A Resource is an immutable representation of the entity producing telemetry as Attributes.
+
+    Note:
+        Attribute values are expected not to be mutated after ``Resource``
+        creation. ``Resource.__hash__`` lazily caches the computed hash, so
+        mutating nested mutable values (such as mappings) in place is
+        unsupported and can leave the cached hash stale.
+    """
 
     _attributes: BoundedAttributes
     _schema_url: str
+    _schema_url_conflict: bool
+    _hash: int | None
 
     def __init__(self, attributes: Attributes, schema_url: str | None = None):
         # Immutable set to true so attributes cannot be added or removed after creation.
@@ -175,6 +184,8 @@ class Resource:
         if schema_url is None:
             schema_url = ""
         self._schema_url = schema_url
+        self._schema_url_conflict = False
+        self._hash = None
 
     @staticmethod
     def create(
@@ -223,12 +234,15 @@ class Resource:
         """Merges this resource and an updating resource into a new `Resource`.
 
         If a key exists on both the old and updating resource, the value of the
-        updating resource will override the old resource value.
+        updating resource will override the old resource value. Attributes are
+        always merged, regardless of `schema_url`.
 
         The updating resource's `schema_url` will be used only if the old
-        `schema_url` is empty. Attempting to merge two resources with
-        different, non-empty values for `schema_url` will result in an error
-        and return the old resource.
+        `schema_url` is empty. If both resources have a non-empty
+        `schema_url` and they differ, no common schema URL can be
+        established: the merged resource's `schema_url` is cleared (set to
+        the empty string). Once a resource's `schema_url` has been cleared
+        this way, it stays cleared through any further merges.
 
         Args:
             other: The other resource to be merged.
@@ -239,28 +253,49 @@ class Resource:
         merged_attributes = dict(self.attributes)
         merged_attributes.update(other.attributes)
 
-        if self.schema_url == "":
-            schema_url = other.schema_url
-        elif other.schema_url == "":
-            schema_url = self.schema_url
-        elif self.schema_url == other.schema_url:
-            schema_url = other.schema_url
-        else:
-            logger.error(
-                "Failed to merge resources: The two schemas %s and %s are incompatible",
-                self.schema_url,
-                other.schema_url,
-            )
-            return self
-        return Resource(merged_attributes, schema_url)
+        # pylint: disable-next=protected-access
+        conflict = self._schema_url_conflict or other._schema_url_conflict
+        schema_url = ""
+        if not conflict:
+            if self.schema_url == "":
+                schema_url = other.schema_url
+            elif other.schema_url == "":
+                schema_url = self.schema_url
+            elif self.schema_url == other.schema_url:
+                schema_url = other.schema_url
+            else:
+                conflict = True
+                logger.warning(
+                    "Could not find a common schema URL between %s and %s, clearing schema_url",
+                    self.schema_url,
+                    other.schema_url,
+                )
+
+        merged_resource = Resource(merged_attributes, schema_url)
+        # pylint: disable-next=protected-access
+        merged_resource._schema_url_conflict = conflict
+        return merged_resource
 
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, Resource):
             return False
-        return self._attributes == other._attributes and self._schema_url == other._schema_url
+        return (
+            self._attributes == other._attributes
+            and self._schema_url == other._schema_url
+            and self._schema_url_conflict == other._schema_url_conflict
+        )
 
     def __hash__(self) -> int:
-        return hash(f"{dumps(self._attributes.copy(), sort_keys=True, default=_json_default)}|{self._schema_url}")
+        # The hash is lazily cached under the Resource immutability contract.
+        # BoundedAttributes(immutable=True) blocks top-level changes, but nested
+        # mutable values (such as mappings) are not deep-frozen; mutating them
+        # in place after creation is unsupported and leaves _hash stale.
+        if self._hash is None:
+            self._hash = hash(
+                f"{dumps(self._attributes.copy(), sort_keys=True, default=_json_default)}"
+                f"|{self._schema_url}|{self._schema_url_conflict}"
+            )
+        return self._hash
 
     def to_json(self, indent: int | None = 4) -> str:
         return dumps(
@@ -330,7 +365,7 @@ class ResourceDetector(abc.ABC):
 class OTELResourceDetector(ResourceDetector):
     # pylint: disable=no-self-use
     def detect(self) -> "Resource":
-        env_resources_items = environ.get(OTEL_RESOURCE_ATTRIBUTES)
+        env_resources_items = parse_string_env_var(OTEL_RESOURCE_ATTRIBUTES)
         env_resource_map: dict[str, AnyValue] = {}
 
         if env_resources_items:
@@ -344,10 +379,13 @@ class OTELResourceDetector(ResourceDetector):
                         exc,
                     )
                     continue
+                # The spec requires "," and "=" to be percent encoded in keys
+                # as well as values, so both are decoded.
+                key_url_decoded = parse.unquote(key.strip())
                 value_url_decoded = parse.unquote(value.strip())
-                env_resource_map[key.strip()] = value_url_decoded
+                env_resource_map[key_url_decoded] = value_url_decoded
 
-        service_name = environ.get(OTEL_SERVICE_NAME)
+        service_name = parse_string_env_var(OTEL_SERVICE_NAME)
         if service_name:
             env_resource_map[SERVICE_NAME] = service_name
         return Resource(env_resource_map)
@@ -677,7 +715,9 @@ def _build_resource_detectors() -> list["ResourceDetector"]:
     OTEL_EXPERIMENTAL_RESOURCE_DETECTORS is respected for either name.
     """
     configured_detector_names = [
-        name.strip() for name in environ.get(OTEL_EXPERIMENTAL_RESOURCE_DETECTORS, "").split(",") if name.strip()
+        name.strip()
+        for name in parse_string_env_var(OTEL_EXPERIMENTAL_RESOURCE_DETECTORS, default="").split(",")
+        if name.strip()
     ]
     default_detector_names = [] if "service_instance" in configured_detector_names else ["service_instance"]
     detector_names: list[str] = list(dict.fromkeys(default_detector_names + configured_detector_names + ["otel"]))
@@ -743,12 +783,10 @@ def get_aggregated_resources(
     """
     detectors_merged_resource = initial_resource or Resource.create()
 
-    # The executor is not used as a context manager: exiting it would call
-    # `shutdown(wait=True)` and join still-running workers, so a detector that
-    # blocks longer than `timeout` would hold up the whole call regardless of
-    # `future.result(timeout=...)`. Shut down without waiting instead so the
-    # timeout actually bounds this call. A detector that outlives the timeout
-    # continues in its worker thread until detect() returns.
+    # A detector that exceeds `timeout` is skipped, but shutdown still joins
+    # its worker so no threads outlive this call. A detector that blocks
+    # indefinitely therefore blocks this call. `cancel_futures=True` drops
+    # detectors that have not started yet if a `raise_on_error` detector raises.
     executor = concurrent.futures.ThreadPoolExecutor(max_workers=4)
     try:
         futures = [executor.submit(detector.detect) for detector in detectors]
@@ -773,6 +811,6 @@ def get_aggregated_resources(
             finally:
                 detectors_merged_resource = detectors_merged_resource.merge(detected_resource)
     finally:
-        executor.shutdown(wait=False, cancel_futures=True)
+        executor.shutdown(wait=True, cancel_futures=True)
 
     return detectors_merged_resource

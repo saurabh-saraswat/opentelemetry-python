@@ -161,14 +161,6 @@ include = [
 exclude = [
   "opentelemetry-sdk/tests",
   "opentelemetry-configuration/tests",
-  "opentelemetry-sdk/src/opentelemetry/sdk/metrics/_internal/__init__.py",
-  "opentelemetry-sdk/src/opentelemetry/sdk/metrics/_internal/aggregation.py",
-  "opentelemetry-sdk/src/opentelemetry/sdk/metrics/_internal/exemplar/exemplar_reservoir.py",
-  "opentelemetry-sdk/src/opentelemetry/sdk/metrics/_internal/export/",
-  "opentelemetry-sdk/src/opentelemetry/sdk/metrics/_internal/instrument.py",
-  "opentelemetry-sdk/src/opentelemetry/sdk/metrics/_internal/measurement_consumer.py",
-  "opentelemetry-sdk/src/opentelemetry/sdk/metrics/_internal/metric_reader_storage.py",
-  "opentelemetry-sdk/src/opentelemetry/sdk/metrics/_internal/view.py",
   "opentelemetry-sdk/benchmarks",
   "exporter/opentelemetry-exporter-http-transport/tests",
   "exporter/opentelemetry-exporter-otlp-proto-grpc/tests",
@@ -185,7 +177,11 @@ strict = [
   "opentelemetry-semantic-conventions",
   "opentelemetry-sdk/src/opentelemetry/sdk/environment_variables",
   "opentelemetry-sdk/src/opentelemetry/sdk/resources",
+  "opentelemetry-sdk/src/opentelemetry/sdk/util/__init__.py",
   "opentelemetry-api/src/opentelemetry/attributes/__init__.py",
+  "opentelemetry-api/src/opentelemetry/util/_compat.py",
+  "opentelemetry-api/tests/test_sdk_backcompat.py",
+  "opentelemetry-api/tests/util/test_compat.py",
 ]
 
 [tool.datamodel-codegen]
@@ -201,7 +197,7 @@ use-title-as-name = true
 use-union-operator = true
 target-python-version = "3.10"
 custom-template-dir = "opentelemetry-configuration/codegen"
-additional-imports = "typing.ClassVar,opentelemetry.configuration._common._additional_properties"
+additional-imports = "dataclasses.field,opentelemetry.configuration._common._additional_properties"
 
 [tool.towncrier]
 directory = ".changelog"
@@ -248,5 +244,17 @@ dev = [
     "pre-commit",
     "datamodel-code-generator[http]",
     "datamodel-code-generator[ruff]",
+    { include-group = "towncrier" },
+]
+build = [
+    "hatchling",
+]
+toml = [
+    "toml",
+]
+towncrier = [
     "towncrier",
+]
+twine = [
+    "twine",
 ]
